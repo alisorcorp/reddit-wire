@@ -7,3 +7,4 @@ numpy
 phonemizer-fork
 espeakng-loader
 google-genai
+mlx-audio; sys_platform == "darwin"  # Qwen3-TTS path (STANDUP_TTS_BACKEND=qwen3), Mac only

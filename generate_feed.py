@@ -15,10 +15,16 @@ Configuration via env vars (set in .env):
   PODCAST_ARTWORK_URL      Full URL to cover art (default: {BASE_URL}/artwork.jpg)
   PODCAST_LANGUAGE         RFC 5646 tag          (default: en-us)
   PODCAST_CATEGORY         iTunes category       (default: Technology)
+  PODCAST_GUID_BASE_URL    Base URL used to build episode GUIDs (default: PODCAST_BASE_URL).
+                           Set it to the ORIGINAL host after moving the feed, so every
+                           episode keeps its GUID and Podcasts doesn't see them as new.
+  PODCAST_NEW_FEED_URL     If set, adds <itunes:new-feed-url> so Apple Podcasts moves
+                           existing subscribers to that URL (set on the OLD host only).
 
 Usage:
   python3 generate_feed.py
 """
+import mimetypes
 import os
 import re
 import subprocess
@@ -34,7 +40,21 @@ from dotenv import load_dotenv
 load_dotenv()
 
 OUTPUT_DIR = Path(__file__).parent / "output"
+EXTRAS_DIR = OUTPUT_DIR / "extras"
 FEED_FILE = OUTPUT_DIR / "feed.xml"
+
+# Audio extensions accepted as bonus/one-off episodes in output/extras/.
+# AUDIO_MIME_OVERRIDES takes precedence over Python's mimetypes module —
+# stdlib returns oddities like "audio/mp4a-latm" for .m4a which Apple
+# Podcasts doesn't handle; we pin the values Podcasts actually accepts.
+EXTRA_AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".aac", ".wav", ".flac", ".ogg", ".opus"}
+AUDIO_MIME_OVERRIDES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".aac": "audio/aac",
+    ".opus": "audio/ogg",
+}
 
 SHOW_TITLE = os.getenv("PODCAST_TITLE", "Reddit Wire")
 SHOW_DESCRIPTION = os.getenv(
@@ -46,6 +66,10 @@ BASE_URL = os.getenv("PODCAST_BASE_URL", "http://localhost:8080").rstrip("/")
 ARTWORK_URL = os.getenv("PODCAST_ARTWORK_URL", f"{BASE_URL}/artwork.jpg")
 LANGUAGE = os.getenv("PODCAST_LANGUAGE", "en-us")
 CATEGORY = os.getenv("PODCAST_CATEGORY", "Technology")
+# GUIDs were historically the enclosure URL. Moving hosts would change them all, so
+# they are built from this base instead, which stays the original host forever.
+GUID_BASE_URL = (os.getenv("PODCAST_GUID_BASE_URL") or BASE_URL).rstrip("/")
+NEW_FEED_URL = (os.getenv("PODCAST_NEW_FEED_URL") or "").strip()
 
 EPISODE_RE = re.compile(
     r"^Reddit (?P<prefix>\w+)"
@@ -68,8 +92,8 @@ def parse_episode_date(date_str: str) -> datetime:
     )
 
 
-def probe_duration_seconds(mp3_path: Path) -> int:
-    """Return MP3 duration in whole seconds via ffprobe. Zero on failure."""
+def probe_duration_seconds(audio_path: Path) -> int:
+    """Return audio duration in whole seconds via ffprobe. Zero on failure."""
     try:
         result = subprocess.run(
             [
@@ -80,7 +104,7 @@ def probe_duration_seconds(mp3_path: Path) -> int:
                 "format=duration",
                 "-of",
                 "csv=p=0",
-                str(mp3_path),
+                str(audio_path),
             ],
             capture_output=True,
             text=True,
@@ -165,6 +189,34 @@ def find_episodes() -> list[tuple[datetime, Path, Path | None, Path | None]]:
     return episodes
 
 
+def find_extra_episodes() -> list[tuple[Path, Path | None]]:
+    """Return [(audio_path, description_path|None), ...] for files in output/extras/.
+
+    Any audio file dropped in output/extras/ becomes a bonus episode.
+    Title is derived from the filename stem (underscores → spaces). A
+    sidecar ``<stem>.description.txt`` next to the audio is used for the
+    episode notes when present.
+    """
+    if not EXTRAS_DIR.is_dir():
+        return []
+    items: list[tuple[Path, Path | None]] = []
+    for p in EXTRAS_DIR.iterdir():
+        if not p.is_file() or p.suffix.lower() not in EXTRA_AUDIO_EXTS:
+            continue
+        desc_path = p.with_suffix(".description.txt")
+        items.append((p, desc_path if desc_path.exists() else None))
+    return items
+
+
+def audio_mime_type(audio_path: Path) -> str:
+    """MIME type for an audio file, preferring podcast-app-friendly values."""
+    ext = audio_path.suffix.lower()
+    if ext in AUDIO_MIME_OVERRIDES:
+        return AUDIO_MIME_OVERRIDES[ext]
+    mime, _ = mimetypes.guess_type(audio_path.name)
+    return mime or "audio/mpeg"
+
+
 def episode_description(
     description_path: Path | None,
     txt_path: Path | None,
@@ -192,25 +244,50 @@ def episode_description(
     return text
 
 
+def render_item(
+    title: str,
+    description: str,
+    audio_path: Path,
+    enclosure_url: str,
+    mime_type: str,
+    explicit: bool = False,
+    guid: str | None = None,
+) -> tuple[float, str]:
+    """Build one <item> XML block. Returns (mtime, xml) so callers can sort."""
+    guid = guid or enclosure_url
+    stat = audio_path.stat()
+    pub_datetime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+    pub_date = format_datetime(pub_datetime)
+    duration = probe_duration_seconds(audio_path)
+    xml = (
+        f"    <item>\n"
+        f"      <title>{escape(title)}</title>\n"
+        f"      <description><![CDATA[{description}]]></description>\n"
+        f"      <pubDate>{pub_date}</pubDate>\n"
+        f"      <enclosure url=\"{escape(enclosure_url)}\" length=\"{stat.st_size}\" type=\"{escape(mime_type)}\"/>\n"
+        f"      <guid isPermaLink=\"false\">{escape(guid)}</guid>\n"
+        f"      <itunes:duration>{format_duration(duration)}</itunes:duration>\n"
+        f"      <itunes:explicit>{'true' if explicit else 'false'}</itunes:explicit>\n"
+        f"    </item>"
+    )
+    return stat.st_mtime, xml
+
+
 def build_feed() -> int:
     if not OUTPUT_DIR.exists():
         print(f"Error: {OUTPUT_DIR} does not exist", file=sys.stderr)
         return 1
 
     episodes = find_episodes()
-    if not episodes:
+    extras = find_extra_episodes()
+    if not episodes and not extras:
         print("Warning: no episodes found in output/", file=sys.stderr)
 
     now = format_datetime(datetime.now(timezone.utc))
-    items: list[str] = []
+    rendered: list[tuple[float, str]] = []
+    any_explicit = False
+
     for date, mp3_path, txt_path, desc_path in episodes:
-        stat = mp3_path.stat()
-        filesize = stat.st_size
-        duration = probe_duration_seconds(mp3_path)
-        # Use the file's mtime for pubDate so "X ago" timestamps are accurate
-        # and multiple episodes per day sort correctly in podcast apps.
-        pub_datetime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-        pub_date = format_datetime(pub_datetime)
         # Build a clean display title: "Reddit Wire - <date>" for morning
         # episodes, "Reddit Wire - <date> (Afternoon|Evening|Late Night)" for
         # others. Normalizes legacy "Reddit Daily" / "Reddit Afternoon" files
@@ -229,19 +306,44 @@ def build_feed() -> int:
             f"Reddit Wire briefing for {date.strftime('%B %d, %Y')}.",
         )
         enclosure_url = f"{BASE_URL}/{quote(mp3_path.name)}"
-        items.append(
-            f"""    <item>
-      <title>{escape(title)}</title>
-      <description><![CDATA[{description}]]></description>
-      <pubDate>{pub_date}</pubDate>
-      <enclosure url="{escape(enclosure_url)}" length="{filesize}" type="audio/mpeg"/>
-      <guid isPermaLink="false">{escape(enclosure_url)}</guid>
-      <itunes:duration>{format_duration(duration)}</itunes:duration>
-      <itunes:explicit>false</itunes:explicit>
-    </item>"""
+        guid = f"{GUID_BASE_URL}/{quote(mp3_path.name)}"
+        # run_daily.sh drops a "<base>.explicit" marker next to stand-up
+        # episodes, whose rewrite is allowed to swear.
+        base = re.sub(r" - Final$", "", mp3_path.stem)
+        explicit = (OUTPUT_DIR / f"{base}.explicit").exists()
+        any_explicit = any_explicit or explicit
+        rendered.append(
+            render_item(
+                title, description, mp3_path, enclosure_url, "audio/mpeg", explicit, guid
+            )
         )
 
-    items_xml = "\n".join(items)
+    for audio_path, desc_path in extras:
+        title = audio_path.stem.replace("_", " ").strip()
+        description = episode_description(desc_path, None, title)
+        # Files in output/extras/ are served under /extras/<name>.
+        enclosure_url = f"{BASE_URL}/extras/{quote(audio_path.name)}"
+        rendered.append(
+            render_item(
+                title,
+                description,
+                audio_path,
+                enclosure_url,
+                audio_mime_type(audio_path),
+                audio_path.with_suffix(".explicit").exists(),
+                f"{GUID_BASE_URL}/extras/{quote(audio_path.name)}",
+            )
+        )
+
+    # Sort all items together by mtime (newest first) so bonus episodes
+    # interleave correctly with the daily run.
+    rendered.sort(key=lambda item: item[0], reverse=True)
+    items_xml = "\n".join(xml for _, xml in rendered)
+    new_feed_xml = (
+        f"    <itunes:new-feed-url>{escape(NEW_FEED_URL)}</itunes:new-feed-url>\n"
+        if NEW_FEED_URL
+        else ""
+    )
     feed = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"
      xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
@@ -253,10 +355,10 @@ def build_feed() -> int:
     <language>{escape(LANGUAGE)}</language>
     <lastBuildDate>{now}</lastBuildDate>
     <generator>Reddit Wire</generator>
-    <itunes:author>{escape(SHOW_AUTHOR)}</itunes:author>
+{new_feed_xml}    <itunes:author>{escape(SHOW_AUTHOR)}</itunes:author>
     <itunes:summary>{escape(SHOW_DESCRIPTION)}</itunes:summary>
     <itunes:category text="{escape(CATEGORY)}"/>
-    <itunes:explicit>false</itunes:explicit>
+    <itunes:explicit>{'true' if any_explicit else 'false'}</itunes:explicit>
     <itunes:image href="{escape(ARTWORK_URL)}"/>
     <itunes:owner>
       <itunes:name>{escape(SHOW_AUTHOR)}</itunes:name>
@@ -266,7 +368,12 @@ def build_feed() -> int:
 </rss>
 """
     FEED_FILE.write_text(feed, encoding="utf-8")
-    print(f"Feed written: {FEED_FILE} ({len(episodes)} episode{'s' if len(episodes) != 1 else ''})")
+    total = len(episodes) + len(extras)
+    extras_note = f", {len(extras)} bonus" if extras else ""
+    print(
+        f"Feed written: {FEED_FILE} "
+        f"({total} episode{'s' if total != 1 else ''}{extras_note})"
+    )
     return 0
 
 

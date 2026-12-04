@@ -14,6 +14,7 @@ Usage:
 """
 import os
 import re
+import subprocess
 import sys
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 
@@ -94,6 +95,37 @@ class RangeHTTPRequestHandler(SimpleHTTPRequestHandler):
             return None  # signal do_GET that we've already written the body
         finally:
             f.close()
+
+    def send_error(self, code, message=None, explain=None):
+        # Something has been probing for an OpenAI-style API (/v1/models) on
+        # this port. Log who is asking so the misconfigured client can be found:
+        # headers identify tailnet callers (Tailscale Serve proxies everything
+        # from 127.0.0.1), and lsof identifies the process for direct local ones.
+        if code == 404:
+            print(f"404 caller: {self._describe_caller()}", file=sys.stderr, flush=True)
+        super().send_error(code, message, explain)
+
+    def _describe_caller(self) -> str:
+        parts = [f"path={self.path!r}", f"ua={self.headers.get('User-Agent')!r}"]
+        for h in ("Tailscale-User-Login", "Tailscale-User-Name", "X-Forwarded-For"):
+            if self.headers.get(h):
+                parts.append(f"{h}={self.headers.get(h)!r}")
+        client_port = self.client_address[1]
+        try:
+            out = subprocess.run(
+                ["/usr/sbin/lsof", "-nP", f"-iTCP:{client_port}", "-sTCP:ESTABLISHED", "-Fpcn"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout
+            procs, pid = [], None
+            for line in out.splitlines():
+                if line.startswith("p"):
+                    pid = line[1:]
+                elif line.startswith("c") and pid and int(pid) != os.getpid():
+                    procs.append(f"{line[1:]}[{pid}]")
+            parts.append(f"proc={','.join(sorted(set(procs))) or 'unknown'}")
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            parts.append(f"proc=lookup-failed({e})")
+        return " ".join(parts)
 
     def end_headers(self):
         # Advertise range support on every response so clients know to ask.
