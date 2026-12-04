@@ -294,14 +294,20 @@ def generate_via_local_llm(prompt: str) -> str:
     # (seen 1k-2.5k), so 12288 keeps comfortable headroom. This is a cap,
     # not an allocation — unused budget costs nothing. Truncating mid-script
     # is a silent failure mode that breaks the downstream marker parser.
-    body = json.dumps({
+    request = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.7,
         "top_p": 0.9,
         "max_tokens": 12288,
         "stream": False,
-    }).encode("utf-8")
+    }
+    # LM Studio caps Gemma's thinking with a reasoning budget; chip's llama-server
+    # doesn't, and Gemma thought through all 12288 tokens there without writing a
+    # script (2026-12-03). LLM_ENABLE_THINKING=false turns thinking off.
+    if os.getenv("LLM_ENABLE_THINKING", "").strip().lower() in ("0", "false", "no", "off"):
+        request["chat_template_kwargs"] = {"enable_thinking": False}
+    body = json.dumps(request).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     # chip's llama-server requires a key; LM Studio on the Mac doesn't.
     if api_key := os.getenv("LLM_API_KEY", "").strip():
