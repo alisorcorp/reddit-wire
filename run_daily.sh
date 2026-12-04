@@ -132,8 +132,13 @@ sys.exit(0 if target in loaded else 1)
     fi
 fi
 
-# 1. Fetch Reddit Data
-run_with_timeout 180 python3 fetch_reddit.py
+# 1. Fetch Reddit Data. A failed fetch or script step must stop the run: carrying
+# on would rebuild today's episode from yesterday's leftover files.
+rm -f podcast_script.txt podcast_description.txt podcast_closing.txt
+if ! run_with_timeout 180 python3 fetch_reddit.py; then
+    echo "[$(date '+%F %T')] ERROR: fetch_reddit.py failed; no episode today" >&2
+    exit 1
+fi
 
 # 2. Generate Podcast Script
 # Timeout is generous because local inference (Gemma 4 26B-A4B + reasoning)
@@ -141,7 +146,10 @@ run_with_timeout 180 python3 fetch_reddit.py
 # or cold-start edge cases. Gemini API path typically returns in ~10-15s and
 # is unaffected. chip's iGPU is about half as fast, so SUMMARIZE_TIMEOUT and
 # LLM_TIMEOUT are raised in its .env.
-run_with_timeout "${SUMMARIZE_TIMEOUT:-600}" python3 summarize_news.py
+if ! run_with_timeout "${SUMMARIZE_TIMEOUT:-600}" python3 summarize_news.py || [ ! -s podcast_script.txt ]; then
+    echo "[$(date '+%F %T')] ERROR: summarize_news.py failed or wrote no script; no episode today" >&2
+    exit 1
+fi
 
 # 2b. Optional stand-up rewrite (PODCAST_STYLE=standup). The news script is
 # rewritten as a stand-up set. If the rewrite fails, today ships as a normal
